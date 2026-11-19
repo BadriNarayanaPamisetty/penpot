@@ -21,6 +21,7 @@
    [app.common.logic.tokens-propagation :as cltp]
    [app.common.logic.tokenscript :as cts]
    [app.common.types.token :as cto]
+   [app.common.types.token-values :as cttv]
    [app.common.types.tokens-lib :as ctob]
    [cuerdas.core :as str]
    [promesa.core :as p]))
@@ -720,7 +721,7 @@
   with the saved values may be out of date."
   [resolved saved]
   (some (fn [[token-name token]]
-          (not= (:resolved-value token) (get saved token-name)))
+          (not (cttv/same-resolved-value? (:resolved-value token) (get saved token-name))))
         resolved))
 
 (defn resolve-page-for-reader
