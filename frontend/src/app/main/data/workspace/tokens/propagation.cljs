@@ -71,7 +71,8 @@
 (defn- users-by-root
   "Map of each shape of `root-ids` to the ids of the shapes under it, or
   itself, that apply the `changed` tokens, found without decoding the
-  shapes that are still encoded."
+  shapes that are still encoded: on the main thread, unlike
+  `pv/page-stale-thumbnails` in the drain worker."
   [objects root-ids changed]
   (let [root-ids (set root-ids)
         found    (volatile! {})
@@ -115,17 +116,14 @@
 ;; Propagation -----------------------------------------------------------------
 
 (defn- propagate-page
-  "Events that set the out of date shapes of `page-id` to `resolved-tokens`,
-  together with `changes`, in a single commit tagged with `tags`.
-  `:root-ids` limits it to those shapes and their descendants; otherwise
-  only the shapes that apply the `changed` tokens are checked, or all of
-  them when `changed` is nil. With `:thumbnails-only?` no shape is set: the
-  page is set when it is opened or read, and the thumbnails of its frames
-  `frame-ids` and main components `main-ids` that are left out of date are
-  cleared. With `:background?` the commit is not undoable. Without `changes`
-  the commit only follows the tokens, so it goes through while saves fail."
+  "Events that set the out of date shapes of a scope (`plan-scopes`) to
+  `resolved-tokens`, with its `changes`, in one commit tagged with `tags`.
+  With `:thumbnails-only?` they clear the thumbnails it leaves out of date
+  instead. Without `changes` the commit only follows the tokens, so it goes
+  through while saves fail."
   [it state resolved-tokens changed
-   {:keys [page-id root-ids changes save-resolved? thumbnails-only? main-ids frame-ids background?]
+   {:keys [page-id root-ids changes save-resolved? thumbnails-only? main-ids frame-ids background?
+           undo-group]
     scope-targets :targets} tags]
   (let [derived? (nil? changes)
         file-id  (get state :current-file-id)
@@ -165,7 +163,8 @@
               (pcb/set-tokens-resolved saved (cltp/values-to-save resolved-tokens saved)))
             (cond-> (seq tags) (update :tags (fnil into #{}) tags))
             ;; Work in the background is not something to undo
-            (cond-> background? (pcb/set-save-undo? false)))]
+            (cond-> background? (pcb/set-save-undo? false))
+            (cond-> (and (some? undo-group) (not background?)) (assoc :undo-group undo-group)))]
 
     (rx/concat
      (dwta/commit-token-values state changes page-id objects targets derived?)
@@ -322,10 +321,97 @@
   (update-in state [:files (:current-file-id state) :data]
              cfc/process-changes (:redo-changes changes) false))
 
+(defn- plan-scopes
+  "The scopes that set the `changed` tokens in `state` (see `run-scopes`),
+  each with the `:units` of work it weighs, and their total `:units`;
+  whether the pages after the first only clear their thumbnails in the
+  background (`:background?`) and whether the drain sets the other pages
+  (`:drain-pages?`)."
+  [state changed {:keys [page-id root-ids changes thumbnails-only? undo-group]}]
+  (let [lazy?        (dwta/lazy?)
+        drain-pages? (and lazy? (drain?) (nil? root-ids) (not thumbnails-only?))
+        scopes       (if (some? root-ids)
+                       [{:page-id page-id :root-ids root-ids}]
+                       (cond-> (vec (page-scopes state changed lazy? thumbnails-only?))
+                         drain-pages?    (subvec 0 1)
+                         (some? changes) (assoc-in [0 :changes] changes)
+                         :always         (assoc-in [0 :save-resolved?] true)))
+        scopes       (cond->> scopes
+                       (some? undo-group) (mapv #(assoc % :undo-group undo-group)))
+        background?  (boolean (and (next scopes) (every? :thumbnails-only? (rest scopes))))
+        ;; The current page weighs as much as the other pages waited for
+        scopes       (into [(assoc (first scopes) :units (if background? 1 (max 1 (dec (count scopes)))))]
+                           (map #(if background? (assoc % :background? true :units 0) (assoc % :units 1)))
+                           (rest scopes))]
+    {:scopes       scopes
+     :units        (reduce + (map :units scopes))
+     :background?  background?
+     :drain-pages? drain-pages?}))
+
+(defn- resolve-changed
+  "Observable of `[resolved-tokens changed]`: the active tokens of
+  `new-state` resolved, and the ones that change, the tokens `token-names`,
+  the ones whose value differs from `previous-tokens` resolved in `state`,
+  or nil for any token."
+  [state new-state previous-tokens token-names]
+  (->> (dwta/resolve-sets (dwta/active-tokens new-state) (dwta/base-font-size new-state))
+       (rx/mapcat
+        (fn [resolved-tokens]
+          (cond
+            (some? token-names)
+            (rx/of [resolved-tokens (select-keys resolved-tokens token-names)])
+
+            (some? previous-tokens)
+            (->> (dwta/resolve-sets previous-tokens (dwta/base-font-size state))
+                 (rx/map #(vector resolved-tokens (changed-tokens resolved-tokens %))))
+
+            :else
+            (rx/of [resolved-tokens nil]))))))
+
+(defn- propagate
+  "Events that set the shapes to `resolved-tokens`, for the `changed` tokens,
+  in one undo transaction: the current page first and then the other
+  pages, or the drain."
+  [state stream resolved-tokens changed {:keys [root-ids] :as opts}]
+  (let [{:keys [scopes units background? drain-pages?]} (plan-scopes state changed opts)
+        undo-id (js/Symbol)
+        tpoint  (ct/tpoint-ms)
+        ;; Covering every shape it updates the copies itself
+        tags    (when (nil? root-ids) #{:token-propagation})]
+    (l/inf :status "START" :hint "propagate-tokens"
+           :tokens (count resolved-tokens) :pages (count scopes))
+    (->> (rx/concat
+          (rx/of (dwtpr/add-work units)
+                 (dwu/start-undo-transaction undo-id :timeout false))
+          (run-scopes stream resolved-tokens changed (take 1 scopes) tags)
+          (if background?
+            (rx/of (dwu/commit-undo-transaction undo-id))
+            (rx/empty))
+          ;; The texts of the current page are laid out before the other
+          ;; pages are set; the change and the page are saved once the
+          ;; dialog closes
+          (if (or (next scopes) drain-pages?)
+            (rx/of ::dw/layout-texts
+                   (dwtpr/persist-when-closed))
+            (rx/empty))
+          (run-scopes stream resolved-tokens changed (rest scopes) tags)
+          (if background?
+            (rx/empty)
+            (rx/of (dwu/commit-undo-transaction undo-id)))
+          ;; The pages left out of date
+          (if drain-pages?
+            (let [current-page-id (:current-page-id state)]
+              (rx/of (drain/start resolved-tokens changed
+                                  (into [] (remove #(= % current-page-id))
+                                        (:pages (dsh/lookup-file-data state))))))
+            (rx/empty)))
+         (rx/finalize
+          #(l/inf :status "END" :hint "propagate-tokens" :elapsed (tpoint))))))
+
 (defn- run-propagation
   "The work of a propagation, from the state when the previous one has
   finished."
-  [run-id {:keys [page-id root-ids previous-tokens changes thumbnails-only?]}]
+  [run-id {:keys [previous-tokens changes token-names] :as opts}]
   (ptk/reify ::run-propagation
     ptk/WatchEvent
     (watch [_ state stream]
@@ -334,82 +420,27 @@
        (->> (rx/defer
              (fn []
                (let [previous-tokens (if (some? changes) (dwta/active-tokens state) previous-tokens)
-                     tokens-tree     (dwta/active-tokens (cond-> state (some? changes) (with-changes changes)))
-                     commit-changes  (when (and (some? changes) (seq (:redo-changes changes)))
-                                       (rx/of (dch/commit-changes changes)))
-
-                     propagate
-                     (fn [[resolved-tokens changed]]
-                       (cond
-                         ;; While saves fail the change of the user is refused, and
-                         ;; with it the values of every page
-                         (and (some? changes) (plk/locked? state))
-                         (rx/empty)
-
-                         (and (some? changed) (empty? changed))
-                         ;; Nothing to set; the changes of tokens still go
-                         (or commit-changes (rx/empty))
-
-                         :else
-                         (let [undo-id (js/Symbol)
-                               tpoint  (ct/tpoint-ms)
-                               ;; The drain sets the other pages and clears their thumbnails
-                               drain-pages? (and (dwta/lazy?) (drain?) (nil? root-ids) (not thumbnails-only?))
-                               scopes  (if (some? root-ids)
-                                         [{:page-id page-id :root-ids root-ids}]
-                                         (cond-> (vec (page-scopes state changed (dwta/lazy?) thumbnails-only?))
-                                           drain-pages?    (subvec 0 1)
-                                           (some? changes) (assoc-in [0 :changes] changes)
-                                           :always         (assoc-in [0 :save-resolved?] true)))
-                               ;; Thumbnails only, cleared while the user goes on working
-                               background? (and (next scopes) (every? :thumbnails-only? (rest scopes)))
-                               ;; The current page weighs as much as the other pages waited for
-                               scopes  (into [(assoc (first scopes) :units (if background? 1 (max 1 (dec (count scopes)))))]
-                                             (map #(if background? (assoc % :background? true :units 0) (assoc % :units 1)))
-                                             (rest scopes))
-                               units   (reduce + (map :units scopes))
-                               ;; Covering every shape it updates the copies itself
-                               tags    (when (nil? root-ids) #{:token-propagation})]
-                           (l/inf :status "START" :hint "propagate-tokens"
-                                  :tokens (count resolved-tokens) :pages (count scopes))
-                           (->> (rx/concat
-                                 (rx/of (dwtpr/add-work units)
-                                        (dwu/start-undo-transaction undo-id :timeout false))
-                                 (run-scopes stream resolved-tokens changed (take 1 scopes) tags)
-                                 (if background?
-                                   (rx/of (dwu/commit-undo-transaction undo-id))
-                                   (rx/empty))
-                                 ;; The texts of the current page are laid out before
-                                 ;; the other pages are set; the change and the page
-                                 ;; are saved once the dialog closes
-                                 (if (or (next scopes) drain-pages?)
-                                   (rx/of ::dw/layout-texts
-                                          (dwtpr/persist-when-closed))
-                                   (rx/empty))
-                                 (run-scopes stream resolved-tokens changed (rest scopes) tags)
-                                 (if background?
-                                   (rx/empty)
-                                   (rx/of (dwu/commit-undo-transaction undo-id)))
-                                 ;; The pages left out of date
-                                 (if drain-pages?
-                                   (let [current-page-id (:current-page-id state)]
-                                     (rx/of (drain/start resolved-tokens changed
-                                                         (into [] (remove #(= % current-page-id))
-                                                               (:pages (dsh/lookup-file-data state))))))
-                                   (rx/empty)))
-                                (rx/finalize
-                                 #(l/inf :status "END" :hint "propagate-tokens" :elapsed (tpoint)))))))]
-
-                 (if (some? tokens-tree)
-                   (->> (dwta/resolve-sets tokens-tree (dwta/base-font-size state))
+                     new-state       (cond-> state (some? changes) (with-changes changes))
+                     commit-changes  (if (and (some? changes) (seq (:redo-changes changes)))
+                                       (rx/of (dch/commit-changes changes))
+                                       (rx/empty))]
+                 (if (some? (dwta/active-tokens new-state))
+                   (->> (resolve-changed state new-state previous-tokens token-names)
                         (rx/mapcat
-                         (fn [resolved-tokens]
-                           (if (some? previous-tokens)
-                             (->> (dwta/resolve-sets previous-tokens (dwta/base-font-size state))
-                                  (rx/map #(vector resolved-tokens (changed-tokens resolved-tokens %))))
-                             (rx/of [resolved-tokens nil]))))
-                        (rx/mapcat propagate))
-                   (or commit-changes (rx/empty))))))
+                         (fn [[resolved-tokens changed]]
+                           (cond
+                             ;; While saves fail the change of the user is
+                             ;; refused, and with it the values of every page
+                             (and (some? changes) (plk/locked? state))
+                             (rx/empty)
+
+                             ;; Nothing to set; the changes of tokens still go
+                             (and (some? changed) (empty? changed))
+                             commit-changes
+
+                             :else
+                             (propagate state stream resolved-tokens changed opts)))))
+                   commit-changes))))
             (rx/catch #(rx/concat
                         (rx/of (propagation-finished run-id))
                         (rx/throw %))))
@@ -432,8 +463,11 @@
     commit each.
   - `:previous-tokens`, the active token sets before a change, limits it to the
     shapes that apply the tokens whose resolved value changed.
-  - `:changes`, a change of the tokens to commit with the current page; the
-    tokens before it are the previous ones.
+  - `:changes`, a change of the tokens or of the base font size to commit
+    with the current page; the tokens before it are the previous ones.
+  - `:token-names` limits it to the shapes that apply those tokens.
+  - `:undo-group`: the commits are undone with the other ones of that
+    group.
   - `:thumbnails-only?`: set no shape, only clear the thumbnails left out
     of date, on every page.
 
