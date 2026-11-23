@@ -25,6 +25,8 @@ The editor saves through `update-file-v2`: it sends `:commits` in edit order, on
 
 The deprecated `update-file` remains for old clients: it accepts flat `:changes` or `:changes-with-metadata` groups (partial saves require a `:commit-id` in every group) and stores empty undo. The current editor does not fall back to it.
 
+The editor opts in to `:repair-in-response`. When the server can order edit → repair, it stores consecutive edit and repair revisions: the first keeps the editor's undo and the second has empty undo. The system snapshot keeps the data before both; the two redo lists applied in revision order reconstruct the stored file. If this order cannot be proven safe, the server keeps repair → edit and delivers the repair over WebSocket instead. If the opt-in fallback relinks image references, the edit redo includes the final references but the accepted undo still comes from the editor. An automatic repair is never an editor undo entry. Exact inverse generation, deduplication of repeated POSTs and undo-history recovery on reload are separate contracts.
+
 ## changes-builder API
 
 `common/src/app/common/files/changes_builder.cljc` (usually alias `pcb`) is the fluent builder. Start from `(pcb/empty-changes <it> <page-id>)` or `(pcb/empty-changes nil <page-id>)` for tests.
