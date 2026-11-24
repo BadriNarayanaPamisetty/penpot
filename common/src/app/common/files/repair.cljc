@@ -356,9 +356,9 @@
     ;; and link to it. If not, detach the shape.
     (log/debug :hint "repairing shape :ref-shape-not-found" :id (:id shape) :name (:name shape) :page-id page-id)
     (cond
-      (or (nil? current) (some? ref-shape))
+      (or (nil? current) (some? ref-shape) (ctk/main-instance? current))
       (do
-        (log/debug :hint "  -> shape removed or ref shape found, nothing to repair")
+        (log/debug :hint "  -> shape removed, ref shape found or shape is a main, nothing to repair")
         (pcb/empty-changes nil page-id))
 
       (some? lost-main)
@@ -488,17 +488,22 @@
 
 (defmethod repair-error :nested-main-not-allowed
   [_ {:keys [shape page-id] :as error} file-data _]
-  (let [repair-shape
+  (let [objects      (-> (ctpl/get-page file-data page-id) :objects)
+        current      (get objects (:id shape))
+        inside-main? (some ctk/main-instance? (cfh/get-parents objects (:id shape)))
+
+        repair-shape
         (fn [shape]
           ;; Convert the shape in a top main head.
           (log/debug :hint "  -> set :component-root")
           (assoc shape :component-root true))]
 
     (log/debug :hint "repairing shape :nested-main-not-allowed" :id (:id shape) :name (:name shape) :page-id page-id)
-    (-> (pcb/empty-changes nil page-id)
-        (pcb/with-file-data file-data)
-        (pcb/update-shapes [(:id shape)] repair-shape)
-        (pcb/change-parent uuid/zero [shape] nil {:allow-altering-copies true}))))
+    (cond-> (-> (pcb/empty-changes nil page-id)
+                (pcb/with-file-data file-data)
+                (pcb/update-shapes [(:id shape)] repair-shape))
+      inside-main?
+      (pcb/change-parent uuid/zero [current] nil {:allow-altering-copies true}))))
 
 (defmethod repair-error :root-copy-not-allowed
   [_ {:keys [shape page-id] :as error} file-data _]
@@ -849,12 +854,23 @@
 (defmethod repair-error :variant-not-main
   [_ {:keys [shape page-id]} file-data _]
   (let [page      (ctpl/get-page file-data page-id)
-        shape-ids (cfh/get-children-ids-with-self (:objects page) (:id shape))]
+        component (ctkl/get-component file-data (:component-id shape))
+        claimed?  (and (some? component)
+                       (= (:component-file shape) (:id file-data))
+                       (= (:main-instance-id component) (:id shape))
+                       (= (:main-instance-page component) page-id))]
     (log/debug :hint "repairing shape :variant-not-main" :id (:id shape) :name (:name shape) :page-id page-id)
-    (log/debug :hint "  -> delete shapes" :shape-ids shape-ids)
-    (-> (pcb/empty-changes nil page-id)
-        (pcb/with-file-data file-data)
-        (pcb/remove-objects shape-ids))))
+    (if claimed?
+      (do
+        (log/debug :hint "  -> set :main-instance")
+        (-> (pcb/empty-changes nil page-id)
+            (pcb/with-file-data file-data)
+            (pcb/update-shapes [(:id shape)] #(assoc % :main-instance true))))
+      (let [shape-ids (cfh/get-children-ids-with-self (:objects page) (:id shape))]
+        (log/debug :hint "  -> delete shapes" :shape-ids shape-ids)
+        (-> (pcb/empty-changes nil page-id)
+            (pcb/with-file-data file-data)
+            (pcb/remove-objects shape-ids))))))
 
 (defmethod repair-error :parent-not-variant
   [_ {:keys [shape page-id]} file-data _]
